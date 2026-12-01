@@ -970,17 +970,22 @@ pub fn definition_surface(
     })
 }
 
-/// [`RecertifyMemo`]'s cap on the bytes its keys hold, the loop area memo's 8 MiB: past it the
-/// memo starts again empty. A round's key is about 45 KB (its definition's supports and its net
-/// as text), so the cap holds about 180 of them.
-const RECERTIFY_MEMO_BYTES: usize = 8 << 20;
+/// [`RecertifyMemo`]'s cap on the certificates it keeps: past it the memo starts again empty.
+/// Each is a digest and a bound (24 bytes, about 1.5 MiB at the cap). It counts certificates,
+/// not the size of what names them: keyed by their text, a filleted part's rounds (about 1.5 MB
+/// each, their supports being swept nets) filled an 8 MiB cap within one feature's rebuild, and
+/// the next rebuild emptied the memo and certified every blend of the part again.
+const RECERTIFY_MEMO_MOST: usize = 1 << 16;
 
 /// The memo of the certificates a kernel holds for the blend and offset faces of a record (not
 /// upstream): the bound proved for each by [`ProceduralBlend::recertify`], an exact round's
 /// recertify or [`OffsetDefinition::recertify`], by what was proved and every bit of the face's
 /// record (its definition and its net, by their debug text, which writes each double so that it
-/// reads back exactly) and of the kernel's tolerances and fixes ([`proof_key`]). The certificate
-/// reads nothing else, so a hit stands for the proof run again.
+/// reads back exactly) and of the kernel's tolerances and fixes ([`proof_key`]), kept under that
+/// text's content digest ([`crate::geom::content`]: 128 bits, two texts alike with probability
+/// under `2^-82` up to 4 MiB of text and `2^-78` up to 16 MiB), which the text is written into
+/// without being kept. The certificate reads nothing else, so a hit stands for the proof run
+/// again.
 ///
 /// It is filled where a face's certificate is known to hold: when a reader's proof finishes, and
 /// when a body is written to its record ([`face_definition`]), since every blend face of a body is
@@ -994,8 +999,7 @@ const RECERTIFY_MEMO_BYTES: usize = 8 << 20;
 /// with the curve cache memo.
 #[derive(Debug, Default)]
 pub struct RecertifyMemo {
-    bounds: std::collections::HashMap<Box<str>, f64>,
-    bytes: usize,
+    bounds: std::collections::HashMap<crate::geom::content::ContentId, f64>,
 }
 
 impl RecertifyMemo {
@@ -1011,40 +1015,41 @@ impl RecertifyMemo {
         self.bounds.is_empty()
     }
 
-    /// Keeps `bound` for `key`, its keys holding at most `cap` bytes: past the cap the memo
-    /// starts again empty. A key larger than the cap on its own is not kept, and the memo is
-    /// left as it was, since emptying it would not make room for that key.
-    fn remember(&mut self, key: String, bound: f64, cap: usize) {
-        if key.len() > cap || self.bounds.contains_key(key.as_str()) {
+    /// Keeps `bound` for `key`, the memo keeping at most `most` certificates: one past that
+    /// starts it again empty.
+    fn remember(&mut self, key: crate::geom::content::ContentId, bound: f64, most: usize) {
+        if self.bounds.contains_key(&key) {
             return;
         }
-        if self.bytes + key.len() > cap {
+        if self.bounds.len() >= most {
             self.bounds.clear();
-            self.bytes = 0;
         }
-        // (a boxed key holds its length exactly, not a grown string's spare room)
-        self.bytes += key.len();
-        self.bounds.insert(key.into_boxed_str(), bound);
+        self.bounds.insert(key, bound);
     }
 }
 
 /// The key a proof of `record` is kept under in [`RecertifyMemo`]: what is proved (`kind`), every
 /// bit of the record (its debug text, which writes each double so that it reads back exactly), and
-/// the kernel's tolerances and fixes. `None` when the kernel keeps no memo
-/// ([`Kernel::memoize_curve_caches`] off).
-fn proof_key(k: &Kernel, kind: &str, record: &dyn std::fmt::Debug) -> Option<String> {
+/// the kernel's tolerances and fixes, as that text's content digest: the text is written into the
+/// digest as it is made, never kept (a large blend's is megabytes). `None` when the kernel keeps
+/// no memo ([`Kernel::memoize_curve_caches`] off).
+fn proof_key(
+    k: &Kernel,
+    kind: &str,
+    record: &dyn std::fmt::Debug,
+) -> Option<crate::geom::content::ContentId> {
     use std::fmt::Write as _;
     if !k.memoize_curve_caches {
         return None;
     }
-    let mut key = format!("{kind}\n{:?}", k.tolerances);
+    let mut text = crate::geom::content::Digest::new();
+    // (writing to a digest never fails)
+    let _ = write!(text, "{kind}\n{:?}", k.tolerances);
     for (name, on) in k.fixes.flags() {
-        key.push_str(if on { "+" } else { "-" });
-        key.push_str(name);
+        let _ = write!(text, "{}{name}", if on { "+" } else { "-" });
     }
-    // (writing to a `String` never fails)
-    let _ = write!(key, "\n{record:?}");
-    Some(key)
+    let _ = write!(text, "\n{record:?}");
+    Some(text.finish())
 }
 
 /// The proof `prove` gives for `record` (`kind` says what it proves; [`proof_key`]), from the
@@ -1064,7 +1069,7 @@ fn proved_remembered(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .bounds
-        .get(key.as_str())
+        .get(&key)
     {
         return Ok(hit);
     }
@@ -1074,11 +1079,11 @@ fn proved_remembered(
 }
 
 /// Keeps `bound` as the proof of `key` in the kernel's [`RecertifyMemo`].
-fn remember_proof(k: &Kernel, key: String, bound: f64) {
+fn remember_proof(k: &Kernel, key: crate::geom::content::ContentId, bound: f64) {
     k.recertify_memo
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remember(key, bound, RECERTIFY_MEMO_BYTES);
+        .remember(key, bound, RECERTIFY_MEMO_MOST);
 }
 
 /// What [`proved_remembered`] proves for a procedural blend's record.
@@ -2105,32 +2110,27 @@ mod tests {
         assert!((radius - 28.5).abs() < 1e-9);
     }
 
-    /// The memo keeps keys up to its cap, starts again empty when the next key would pass it,
-    /// and keeps no key larger than the cap on its own, so no such allocation outlives the call.
+    /// The memo keeps certificates up to its cap however large the text that names them (a
+    /// filleted part's rounds are megabytes each), keeps one once, and starts again empty at the
+    /// next one past the cap.
     #[test]
-    fn the_recertify_memo_keeps_no_key_larger_than_its_cap() {
+    fn the_recertify_memo_counts_blends_not_the_size_of_their_text() {
+        let digest = |c: char| {
+            use std::fmt::Write as _;
+            let mut d = crate::geom::content::Digest::new();
+            let _ = write!(d, "{}", c.to_string().repeat(2 << 20));
+            d.finish()
+        };
         let mut memo = RecertifyMemo::default();
-        memo.remember("a".repeat(6), 1.0, 10);
-        memo.remember("b".repeat(4), 2.0, 10);
-        assert_eq!(
-            (memo.len(), memo.bytes),
-            (2, 10),
-            "two keys fill the cap exactly"
-        );
-        memo.remember("c".repeat(3), 3.0, 10);
-        assert_eq!(
-            (memo.len(), memo.bytes),
-            (1, 3),
-            "a key past the cap starts the memo again"
-        );
-        assert_eq!(memo.bounds.get("ccc"), Some(&3.0));
-        memo.remember("d".repeat(11), 4.0, 10);
-        assert_eq!(
-            (memo.len(), memo.bytes),
-            (1, 3),
-            "a key larger than the cap is not kept"
-        );
-        assert_eq!(memo.bounds.get("d".repeat(11).as_str()), None);
+        memo.remember(digest('a'), 1.0, 2);
+        memo.remember(digest('b'), 2.0, 2);
+        memo.remember(digest('a'), 9.0, 2);
+        assert_eq!(memo.len(), 2, "two large blends fit a cap of two");
+        assert_eq!(memo.bounds.get(&digest('a')), Some(&1.0));
+        memo.remember(digest('c'), 3.0, 2);
+        assert_eq!(memo.len(), 1, "a blend past the cap starts the memo again");
+        assert_eq!(memo.bounds.get(&digest('c')), Some(&3.0));
+        assert_ne!(digest('a'), digest('b'));
     }
 
     /// The record conversion's named causes keep the status of the phrase causes they replaced
